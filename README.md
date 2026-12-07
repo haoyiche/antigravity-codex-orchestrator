@@ -61,10 +61,10 @@ git clone https://github.com/haoyiche/antigravity-codex-orchestrator.git
 cd antigravity-codex-orchestrator
 
 # 标准安装
-./scripts/install.sh
+bash ./scripts/install.sh
 
 # 纯按需 Skill 模式（不安装 rules/AGENTS.md）
-./scripts/install.sh --no-rules --force
+bash ./scripts/install.sh --no-rules --force
 ```
 
 ---
@@ -75,6 +75,7 @@ cd antigravity-codex-orchestrator
 | :--- | :--- | :--- |
 | `DUAL_ENGINE_CODEX_MODEL` | 默认 Codex 模型 | `gpt-6.2-sol` |
 | `DUAL_ENGINE_CODEX_EFFORT` | 覆盖默认推理强度（`low` / `medium` / `high` / `xhigh` / `max` / `ultra`） | `high` (`L1/L2`) / `xhigh` (`L3`) |
+| `DUAL_ENGINE_RUNS_DIR` | 指定运行产物存储根目录（也可用 `--runs-dir` 参数覆盖） | `<workdir>/.dual-engine/runs` |
 | `DUAL_ENGINE_CODEX_BIN` | 显式指定 Codex 可执行文件路径 | 自动发现 |
 | `DUAL_ENGINE_GIT_BIN` | 显式指定 `git` 可执行文件路径 | 自动发现 |
 
@@ -116,7 +117,7 @@ python skills/dual-engine/scripts/orchestrate.py delegate \
 ```
 
 ### 运行产物结构
-每次执行都会在目标仓库的 `.dual-engine/runs/<YYYYMMDD-HHMMSS>-<mode>/` 下留痕（已被 `.gitignore` 忽略）：
+默认情况下，每次执行会在目标仓库 `.dual-engine/runs/<YYYYMMDD-HHMMSS>-<mode>/` 下留痕（支持 `DUAL_ENGINE_RUNS_DIR` 或 `--runs-dir` 改存到仓库外；使用默认路径时，工具会自动将 `.dual-engine/` 写入目标仓库本地 `.git/info/exclude`，不改动仓库自身的 `.gitignore`）：
 - `prompt.md` — 实际发给 Codex 的隔离提示词
 - `result.md` — Codex 的结构化最终输出
 - `summary.json` — 退出码、耗时、`verdict`、严重级别统计与 L3 `scope_violation` 检测结果
@@ -128,7 +129,7 @@ python skills/dual-engine/scripts/orchestrate.py delegate \
 
 1. **上下文严格隔离**：严禁向 Codex 倾倒漫长历史对话；L2 仅传递目标摘要、`git diff` 与验证结论，消除先入为主偏差。
 2. **只读沙箱锁死**：L1（`challenge`）与 L2（`review`）在代码层面强制锁定 `-s read-only`。
-3. **2 轮收敛上限**：L2 盲审修复严格限制最多 **2 轮**，超出自动停机并交由用户拍板，防止双模型互相打架。
+3. **2 轮收敛上限**：Antigravity `dual-engine` Skill 工作流在 L2 盲审阶段严格限制最多 **2 轮**，超出后停机并交由用户拍板，防止双模型无限拉扯（独立 CLI 调用默认无状态，由调用方负责轮次控制）。
 4. **L3 白名单越界检测**：`delegate` 在执行前后对 `git status` 做内容哈希快照，一旦修改或新增 `--allow` 之外的文件，立刻标记 `SCOPE_VIOLATION=true`。
 5. **敏感文件自动排除**：L2 diff 提取默认排除 `.env`、`.env.*`、`auth.json`、`*.pem`、`*.key` 等常见凭据文件并在 `summary.json` 中记录。
 

@@ -26,7 +26,7 @@ Pair **Antigravity (Gemini)** as primary architect, explorer, UI/browser driver,
 
 ## 3. Preflight & Sandbox Note
 
-All commands use the zero-dependency runner relative to this skill directory (`<skill_dir>/scripts/orchestrate.py`; Windows fallback `./scripts/run-codex.ps1`).
+All L1–L3 orchestration workflows and safety guardrails require **Python 3.9+** via `<skill_dir>/scripts/orchestrate.py`. *(Windows also ships `./scripts/run-codex.ps1` as a lightweight raw CLI wrapper for direct `exec`/`review`/`resume` calls without L2 diff filtering or L3 scope verification.)*
 
 Run `preflight` before your first live invocation in a session:
 
@@ -94,10 +94,10 @@ python <skill_dir>/scripts/orchestrate.py delegate \
 
 ## 7. Artifacts & Context Hygiene
 
-- Every invocation writes artifacts under `<workdir>/.dual-engine/runs/<timestamp>-<mode>/`:
+- By default, every invocation writes artifacts under `<workdir>/.dual-engine/runs/<timestamp>-<mode>/` (and auto-registers `.dual-engine/` in the target repo's local `.git/info/exclude`). Override the root directory via `--runs-dir <path>` or `DUAL_ENGINE_RUNS_DIR`:
   - `summary.json` — exit code, duration, verdict/scope status, changed files
   - `result.md` — Codex's final structured response
   - `prompt.md` — exact assembled prompt sent to Codex
-  - `stderr.log` — raw CLI stderr
+  - `stdout.log` / `stderr.log` — raw CLI output logs
 - **Context Budget**: Read ONLY `summary.json` and `result.md` back into conversation context. Only inspect `stderr.log` when `exit_code != 0`.
 - **Security Hygiene**: Never include `.env`, API keys, private keys, tokens, or `~/.codex/auth.json` inside briefs, goal strings, or diffs sent to Codex.

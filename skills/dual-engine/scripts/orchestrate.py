@@ -12,15 +12,25 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 DEFAULT_MODEL = os.environ.get("DUAL_ENGINE_CODEX_MODEL", "gpt-6.2-sol")
 DEFAULT_EFFORT_ENV = os.environ.get("DUAL_ENGINE_CODEX_EFFORT", "").strip()
+DEFAULT_RUNS_DIR_ENV = os.environ.get("DUAL_ENGINE_RUNS_DIR", "").strip()
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+POLL_INTERVAL_S = 0.5
+TEARDOWN_GRACE_S = 3.0
+
+VALID_VERDICTS_BY_MODE = {
+    "review": {"APPROVE", "CHANGES_REQUESTED"},
+    "challenge": {"SOLID", "NEEDS_REVISION", "HIGH_RISK"},
+}
 
 SENSITIVE_EXACT_NAMES = {
     ".env",
@@ -33,20 +43,23 @@ SENSITIVE_EXACT_NAMES = {
 SENSITIVE_PREFIXES = (".env.",)
 SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx")
 
-GIT_EXCLUDE_PATHSPECS = [
-    ":(exclude).dual-engine/**",
-    ":(exclude).env",
-    ":(exclude).env.*",
-    ":(exclude)**/.env",
-    ":(exclude)**/.env.*",
-    ":(exclude)**/auth.json",
-    ":(exclude)**/*.pem",
-    ":(exclude)**/*.key",
-    ":(exclude)**/*.p12",
-    ":(exclude)**/*.pfx",
-    ":(exclude)**/*.jks",
-    ":(exclude)**/*.kdbx",
-]
+
+def build_git_exclude_pathspecs() -> List[str]:
+    """Generate both root-level and nested Git exclude pathspecs matching is_sensitive_path."""
+    specs = [":(exclude).dual-engine", ":(exclude).dual-engine/**"]
+    for name in sorted(SENSITIVE_EXACT_NAMES):
+        specs.append(f":(exclude){name}")
+        specs.append(f":(exclude)**/{name}")
+    for prefix in SENSITIVE_PREFIXES:
+        specs.append(f":(exclude){prefix}*")
+        specs.append(f":(exclude)**/{prefix}*")
+    for suffix in SENSITIVE_SUFFIXES:
+        specs.append(f":(exclude)*{suffix}")
+        specs.append(f":(exclude)**/*{suffix}")
+    return specs
+
+
+GIT_EXCLUDE_PATHSPECS = build_git_exclude_pathspecs()
 
 REFERENCES_DIR = Path(__file__).resolve().parent.parent / "references"
 
@@ -175,12 +188,26 @@ def load_reference_template(filename: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def parse_verdict(text: str) -> Optional[str]:
-    """Extract VERDICT: <VALUE> from Codex response."""
-    match = re.search(r"(?im)^\s*VERDICT:\s*([A-Z_]+)\b", text)
-    if not match:
+def parse_verdict(text: str, mode: Optional[str] = None) -> Optional[str]:
+    """Extract a single unambiguous mode-valid VERDICT line from Codex output."""
+    if mode and mode in VALID_VERDICTS_BY_MODE:
+        allowed = VALID_VERDICTS_BY_MODE[mode]
+    else:
+        allowed = set().union(*VALID_VERDICTS_BY_MODE.values())
+
+    declarations: List[str] = []
+    for line in text.splitlines():
+        match = re.match(r"^[ \t]*VERDICT[ \t]*:(.*)$", line, re.IGNORECASE)
+        if match:
+            declarations.append(match.group(1).strip())
+
+    if len(declarations) != 1:
         return None
-    return match.group(1).upper()
+    raw_val = declarations[0]
+    if not re.fullmatch(r"[A-Za-z_]+", raw_val):
+        return None
+    verdict = raw_val.upper()
+    return verdict if verdict in allowed else None
 
 
 def count_review_severities(text: str) -> Dict[str, int]:
@@ -221,11 +248,26 @@ def run_git(
     )
 
 
+def resolve_git_toplevel(git_bin: str, workdir: Path) -> Path:
+    """Resolve the top-level directory of the git repository containing workdir."""
+    proc = run_git(git_bin, workdir, ["rev-parse", "--show-toplevel"])
+    top = proc.stdout.strip()
+    if proc.returncode != 0 or not top:
+        err = proc.stderr.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"Not inside a git repository ({workdir}): {err}")
+    return Path(top).resolve()
+
+
 def get_workdir_context(git_bin: Optional[str], workdir: Path) -> str:
     """Build concise, non-sensitive repository context metadata."""
     lines = [f"- Repository directory name: `{workdir.name}`"]
-    if not git_bin or not (workdir / ".git").exists():
-        lines.append("- Git status: not a git repository or git unavailable")
+    if not git_bin:
+        lines.append("- Git status: git unavailable")
+        return "\n".join(lines)
+
+    top_proc = run_git(git_bin, workdir, ["rev-parse", "--show-toplevel"])
+    if top_proc.returncode != 0:
+        lines.append("- Git status: not a git repository")
         return "\n".join(lines)
 
     branch_proc = run_git(git_bin, workdir, ["rev-parse", "--abbrev-ref", "HEAD"])
@@ -237,27 +279,39 @@ def get_workdir_context(git_bin: Optional[str], workdir: Path) -> str:
     return "\n".join(lines)
 
 
-def _list_changed_paths_for_diff(
-    git_bin: str,
-    workdir: Path,
-    diff_args: List[str],
-) -> List[str]:
-    proc = run_git(git_bin, workdir, ["diff", "--name-only", *diff_args])
-    if proc.returncode != 0:
-        return []
-    return [normalize_rel_path(line) for line in proc.stdout.splitlines() if line.strip()]
-
-
-def _list_untracked_files(git_bin: str, workdir: Path) -> List[str]:
-    proc = run_git(git_bin, workdir, ["ls-files", "--others", "--exclude-standard"])
-    if proc.returncode != 0:
-        return []
-    paths = []
-    for line in proc.stdout.splitlines():
-        norm = normalize_rel_path(line)
-        if norm and not norm.startswith(".dual-engine/"):
+def _split_nul_paths(stdout_text: str) -> List[str]:
+    paths: List[str] = []
+    for raw in stdout_text.split("\0"):
+        if not raw:
+            continue
+        norm = normalize_rel_path(raw)
+        if norm:
             paths.append(norm)
     return paths
+
+
+def _list_changed_paths_for_diff(
+    git_bin: str,
+    git_root: Path,
+    diff_args: List[str],
+) -> List[str]:
+    proc = run_git(git_bin, git_root, ["diff", "--name-only", "-z", *diff_args])
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"git diff --name-only failed: {err}")
+    return _split_nul_paths(proc.stdout)
+
+
+def _list_untracked_files(git_bin: str, git_root: Path) -> List[str]:
+    proc = run_git(git_bin, git_root, ["ls-files", "--others", "--exclude-standard", "-z"])
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"git ls-files failed: {err}")
+    return [
+        norm
+        for norm in _split_nul_paths(proc.stdout)
+        if norm != ".dual-engine" and not norm.startswith(".dual-engine/")
+    ]
 
 
 def extract_review_diff(
@@ -268,33 +322,40 @@ def extract_review_diff(
     max_diff_bytes: int,
 ) -> Tuple[str, str, List[str]]:
     """Extract git diff --stat and patch while excluding sensitive files and .dual-engine/."""
+    git_root = resolve_git_toplevel(git_bin, workdir)
     if staged:
         base_args = ["--cached"]
     elif base:
-        probe = run_git(git_bin, workdir, ["rev-parse", "--verify", "HEAD"])
-        if probe.returncode == 0:
-            base_args = [f"{base}...HEAD"]
-        else:
-            base_args = [base]
+        verify_base = run_git(git_bin, git_root, ["rev-parse", "--verify", base])
+        if verify_base.returncode != 0:
+            err = verify_base.stderr.strip() or f"exit code {verify_base.returncode}"
+            raise RuntimeError(f"Invalid --base ref '{base}': {err}")
+        has_head = run_git(git_bin, git_root, ["rev-parse", "--verify", "HEAD"])
+        if has_head.returncode != 0:
+            raise RuntimeError("Cannot use --base when repository has no HEAD commit.")
+        mb = run_git(git_bin, git_root, ["merge-base", base, "HEAD"])
+        base_args = [f"{base}...HEAD"] if mb.returncode == 0 else [base, "HEAD"]
     else:
-        has_head = run_git(git_bin, workdir, ["rev-parse", "--verify", "HEAD"])
+        has_head = run_git(git_bin, git_root, ["rev-parse", "--verify", "HEAD"])
         base_args = ["HEAD"] if has_head.returncode == 0 else ["--cached"]
 
-    changed_paths = _list_changed_paths_for_diff(git_bin, workdir, base_args)
-    untracked = [] if (staged or base) else _list_untracked_files(git_bin, workdir)
+    changed_paths = _list_changed_paths_for_diff(git_bin, git_root, base_args)
+    untracked = [] if (staged or base) else _list_untracked_files(git_bin, git_root)
 
     excluded_sensitive = sorted(
         {p for p in [*changed_paths, *untracked] if is_sensitive_path(p)}
     )
 
     pathspec_args = ["--", *GIT_EXCLUDE_PATHSPECS]
-    stat_proc = run_git(git_bin, workdir, ["diff", "--stat", *base_args, *pathspec_args])
-    diff_proc = run_git(git_bin, workdir, ["diff", "--no-color", *base_args, *pathspec_args])
+    stat_proc = run_git(git_bin, git_root, ["diff", "--stat", *base_args, *pathspec_args])
+    if stat_proc.returncode != 0:
+        err = stat_proc.stderr.strip() or stat_proc.stdout.strip() or f"exit code {stat_proc.returncode}"
+        raise RuntimeError(f"git diff --stat failed: {err}")
 
-    if diff_proc.returncode != 0 and base:
-        fallback_args = [base]
-        stat_proc = run_git(git_bin, workdir, ["diff", "--stat", *fallback_args, *pathspec_args])
-        diff_proc = run_git(git_bin, workdir, ["diff", "--no-color", *fallback_args, *pathspec_args])
+    diff_proc = run_git(git_bin, git_root, ["diff", "--no-color", *base_args, *pathspec_args])
+    if diff_proc.returncode != 0:
+        err = diff_proc.stderr.strip() or diff_proc.stdout.strip() or f"exit code {diff_proc.returncode}"
+        raise RuntimeError(f"git diff failed: {err}")
 
     diff_stat = stat_proc.stdout.strip()
     diff_content = diff_proc.stdout
@@ -328,9 +389,24 @@ def _hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def snapshot_git_status(git_bin: str, workdir: Path) -> Dict[str, Dict[str, str]]:
-    """Snapshot working tree dirty/untracked files with content hashes, ignoring .dual-engine/."""
-    proc = run_git(git_bin, workdir, ["status", "--porcelain=v1", "-z", "-uall"])
+def _matches_ignore_prefix(norm_path: str, ignore_prefixes: Optional[List[str]]) -> bool:
+    if not ignore_prefixes:
+        return False
+    for prefix in ignore_prefixes:
+        clean = prefix.rstrip("/")
+        if norm_path == clean or norm_path == f"{clean}/" or norm_path.startswith(f"{clean}/"):
+            return True
+    return False
+
+
+def snapshot_git_status(
+    git_bin: str,
+    workdir: Path,
+    ignore_prefixes: Optional[List[str]] = None,
+) -> Dict[str, Dict[str, str]]:
+    """Snapshot dirty, untracked, and ignored files with content hashes, plus rename sources."""
+    git_root = resolve_git_toplevel(git_bin, workdir)
+    proc = run_git(git_bin, git_root, ["status", "--porcelain=v1", "-z", "-uall", "--ignored=traditional"])
     if proc.returncode != 0:
         raise RuntimeError(f"git status failed: {proc.stderr.strip()}")
 
@@ -340,23 +416,28 @@ def snapshot_git_status(git_bin: str, workdir: Path) -> Dict[str, Dict[str, str]
     while idx < len(tokens):
         entry = tokens[idx]
         idx += 1
-        if not entry:
-            continue
-        if len(entry) < 4:
+        if not entry or len(entry) < 4:
             continue
         xy = entry[:2]
         raw_path = entry[3:]
+        orig_norm = ""
         if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
-            # In -z format, rename/copy emits new path first, then old path token.
             if idx < len(tokens):
+                orig_norm = normalize_rel_path(tokens[idx])
                 idx += 1
+
         norm = normalize_rel_path(raw_path)
-        if not norm or norm == ".dual-engine" or norm.startswith(".dual-engine/"):
-            continue
-        entries[norm] = {
-            "status": xy,
-            "sha256": _hash_file(workdir / norm),
-        }
+        if norm and not _matches_ignore_prefix(norm, ignore_prefixes):
+            entries[norm] = {
+                "status": xy,
+                "sha256": _hash_file(git_root / norm),
+            }
+        if orig_norm and not _matches_ignore_prefix(orig_norm, ignore_prefixes):
+            src_status = "R:from" if "R" in xy else "C:from"
+            entries[orig_norm] = {
+                "status": src_status,
+                "sha256": _hash_file(git_root / orig_norm),
+            }
     return entries
 
 
@@ -390,19 +471,67 @@ def matches_allow_patterns(rel_posix_path: str, allow_patterns: List[str]) -> bo
     return False
 
 
-def create_run_dir(workdir: Path, mode: str) -> Path:
-    """Create a unique .dual-engine/runs/<timestamp>-<mode>/ directory."""
-    runs_root = workdir / ".dual-engine" / "runs"
+def ensure_local_git_exclude(workdir: Path, git_bin: Optional[str] = None) -> None:
+    """Byte-safely ensure .dual-engine/ is locally ignored in Git info/exclude."""
+    exclude_path: Optional[Path] = None
+    if git_bin:
+        try:
+            proc = run_git(git_bin, workdir, ["rev-parse", "--git-path", "info/exclude"])
+            raw = proc.stdout.strip()
+            if proc.returncode == 0 and raw:
+                candidate = Path(raw)
+                exclude_path = candidate if candidate.is_absolute() else (workdir / candidate)
+        except (OSError, subprocess.SubprocessError):
+            exclude_path = None
+
+    if exclude_path is None:
+        fallback = workdir / ".git" / "info" / "exclude"
+        if fallback.parent.is_dir():
+            exclude_path = fallback
+        else:
+            return
+
+    if not exclude_path.parent.is_dir():
+        return
+
+    try:
+        raw_bytes = exclude_path.read_bytes() if exclude_path.is_file() else b""
+        lines = [line.rstrip(b"\r").strip() for line in raw_bytes.split(b"\n")]
+        if b".dual-engine/" in lines or b".dual-engine" in lines:
+            return
+        prefix = b"" if (not raw_bytes or raw_bytes.endswith(b"\n")) else b"\n"
+        with exclude_path.open("ab") as fh:
+            fh.write(prefix + b"# Added by antigravity-codex-orchestrator\n.dual-engine/\n")
+    except OSError:
+        pass
+
+
+def create_run_dir(
+    workdir: Path,
+    mode: str,
+    runs_dir: Optional[str] = None,
+    git_bin: Optional[str] = None,
+) -> Path:
+    """Atomically create a unique <runs_root>/<timestamp>-<mode>/ directory."""
+    raw_runs_dir = (runs_dir or DEFAULT_RUNS_DIR_ENV).strip()
+    if raw_runs_dir:
+        runs_root = Path(raw_runs_dir).expanduser().resolve()
+    else:
+        runs_root = workdir / ".dual-engine" / "runs"
+        ensure_local_git_exclude(workdir, git_bin=git_bin)
+
     runs_root.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
     base_name = f"{stamp}-{mode}"
-    candidate = runs_root / base_name
-    counter = 1
-    while candidate.exists():
-        candidate = runs_root / f"{base_name}-{counter}"
-        counter += 1
-    candidate.mkdir(parents=True, exist_ok=False)
-    return candidate
+    for counter in range(0, 1000):
+        name = base_name if counter == 0 else f"{base_name}-{counter}"
+        candidate = runs_root / name
+        try:
+            candidate.mkdir(parents=False, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"Could not allocate unique run directory under {runs_root}")
 
 
 def write_summary(run_dir: Path, payload: Dict[str, object]) -> Path:
@@ -423,6 +552,51 @@ def resolve_effort(cli_effort: Optional[str], default_effort: str) -> str:
     return chosen
 
 
+def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate proc and its descendant processes across Windows and POSIX."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            proc.kill()
+    else:
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=2)
+                return
+            except subprocess.TimeoutExpired:
+                os.killpg(pgid, signal.SIGKILL)
+        except (OSError, subprocess.SubprocessError):
+            proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _has_codex_completed(result_file: Path, stderr_file: Path) -> bool:
+    """Return True once result_file is non-empty and stderr ends with Codex's token summary."""
+    try:
+        if not result_file.is_file() or result_file.stat().st_size == 0 or not stderr_file.is_file():
+            return False
+        size = stderr_file.stat().st_size
+        with stderr_file.open("rb") as fh:
+            if size > 1024:
+                fh.seek(-1024, os.SEEK_END)
+            tail = fh.read().decode("utf-8", errors="replace")
+        return bool(re.search(r"(?im)(?:^|\n)tokens used[ \t]*\r?\n[ \t]*[\d,]+[ \t]*$", tail))
+    except OSError:
+        return False
+
+
 def invoke_codex(
     codex_bin: str,
     workdir: Path,
@@ -435,7 +609,7 @@ def invoke_codex(
     skip_git_check: bool,
     timeout: int,
 ) -> int:
-    """Run non-interactive codex exec with UTF-8 prompt passed via stdin."""
+    """Run non-interactive codex exec with file-backed stdio and teardown-hang recovery."""
     cmd = [
         codex_bin,
         "exec",
@@ -454,27 +628,68 @@ def invoke_codex(
         cmd.append("--skip-git-repo-check")
     cmd.extend(["-o", str(result_file), "-"])
 
-    try:
-        proc = subprocess.run(
+    stdout_file = result_file.parent / "stdout.log"
+    popen_kwargs: Dict[str, object] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    timed_out = False
+    recovered_teardown = False
+    returncode = 1
+    deadline = time.monotonic() + timeout
+    completed_at: Optional[float] = None
+
+    with (
+        tempfile.TemporaryFile(mode="w+b") as stdin_fh,
+        stdout_file.open("wb") as stdout_fh,
+        stderr_file.open("wb") as stderr_fh,
+    ):
+        stdin_fh.write(prompt.encode("utf-8"))
+        stdin_fh.flush()
+        stdin_fh.seek(0)
+        proc = subprocess.Popen(
             cmd,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
+            stdin=stdin_fh,
+            stdout=stdout_fh,
+            stderr=stderr_fh,
+            **popen_kwargs,
         )
-        stderr_file.write_text(proc.stderr or "", encoding="utf-8")
-        if (not result_file.is_file() or not result_file.read_text(encoding="utf-8").strip()) and proc.stdout:
-            result_file.write_text(proc.stdout, encoding="utf-8")
-        return proc.returncode
-    except subprocess.TimeoutExpired as exc:
-        err_text = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        stderr_file.write_text(
-            f"{err_text}\n[TIMEOUT] Codex CLI exceeded {timeout}s timeout.\n".lstrip(),
-            encoding="utf-8",
-        )
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                returncode = rc
+                break
+            now = time.monotonic()
+            if completed_at is None and _has_codex_completed(result_file, stderr_file):
+                completed_at = now
+            if completed_at is not None and (now - completed_at) >= TEARDOWN_GRACE_S:
+                recovered_teardown = True
+                _terminate_process_tree(proc)
+                returncode = 0
+                break
+            if now >= deadline:
+                timed_out = True
+                _terminate_process_tree(proc)
+                returncode = 124
+                break
+            time.sleep(POLL_INTERVAL_S)
+
+    if recovered_teardown:
+        with stderr_file.open("ab") as fh:
+            fh.write(
+                b"\n[INFO] Codex CLI finished output (tokens used) but hung during teardown; terminated process tree cleanly.\n"
+            )
+    elif timed_out:
+        with stderr_file.open("ab") as fh:
+            fh.write(f"\n[TIMEOUT] Codex CLI exceeded {timeout}s timeout.\n".encode("utf-8"))
         return 124
+
+    stdout_text = stdout_file.read_text(encoding="utf-8", errors="replace") if stdout_file.is_file() else ""
+    if (not result_file.is_file() or not result_file.read_text(encoding="utf-8", errors="replace").strip()) and stdout_text.strip():
+        result_file.write_text(stdout_text, encoding="utf-8")
+    return returncode
 
 
 def handle_preflight(args: argparse.Namespace) -> int:
@@ -498,13 +713,19 @@ def handle_preflight(args: argparse.Namespace) -> int:
             codex_version = None
 
     auth_file = Path.home() / ".codex" / "auth.json"
+    try:
+        auth_present = auth_file.is_file()
+    except OSError:
+        auth_present = False
+
+    version_ok = bool(codex_version and re.search(r"\bcodex\b", codex_version, re.IGNORECASE))
     info = {
-        "ok": bool(codex_bin),
+        "ok": bool(codex_bin and version_ok),
         "platform": platform.system(),
         "codex_bin": codex_bin,
         "codex_version": codex_version,
         "git_bin": git_bin,
-        "codex_auth_present": auth_file.is_file(),
+        "codex_auth_present": auth_present,
         "default_model": DEFAULT_MODEL,
         "default_effort": DEFAULT_EFFORT_ENV or "high (challenge/review) | xhigh (delegate)",
     }
@@ -542,7 +763,7 @@ def handle_challenge(args: argparse.Namespace) -> int:
         },
     )
 
-    run_dir = create_run_dir(workdir, "challenge")
+    run_dir = create_run_dir(workdir, "challenge", runs_dir=args.runs_dir, git_bin=git_bin)
     prompt_file = run_dir / "prompt.md"
     result_file = run_dir / "result.md"
     stderr_file = run_dir / "stderr.log"
@@ -575,7 +796,8 @@ def handle_challenge(args: argparse.Namespace) -> int:
 
     duration_s = round(time.monotonic() - started, 2)
     result_text = result_file.read_text(encoding="utf-8") if result_file.is_file() else ""
-    summary = {
+    verdict = parse_verdict(result_text, mode="challenge")
+    summary: Dict[str, object] = {
         "mode": "challenge",
         "sandbox": "read-only",
         "model": model,
@@ -583,10 +805,15 @@ def handle_challenge(args: argparse.Namespace) -> int:
         "dry_run": args.dry_run,
         "exit_code": exit_code,
         "duration_seconds": duration_s,
-        "verdict": parse_verdict(result_text),
+        "verdict": verdict,
         "run_dir": str(run_dir),
         "result_file": str(result_file),
     }
+    if exit_code == 0 and not args.dry_run and verdict is None:
+        summary["verdict_error"] = "Missing or ambiguous VERDICT line"
+        exit_code = 3
+        summary["exit_code"] = exit_code
+
     summary_path = write_summary(run_dir, summary)
     print(f"RUN_DIR={run_dir}")
     print(f"SUMMARY_JSON={summary_path}")
@@ -613,13 +840,18 @@ def handle_review(args: argparse.Namespace) -> int:
     effort = resolve_effort(args.effort, "high")
     model = (args.model or DEFAULT_MODEL).strip()
 
-    diff_stat, diff_content, excluded_sensitive = extract_review_diff(
-        git_bin=git_bin,
-        workdir=workdir,
-        staged=args.staged,
-        base=args.base,
-        max_diff_bytes=args.max_diff_bytes,
-    )
+    try:
+        diff_stat, diff_content, excluded_sensitive = extract_review_diff(
+            git_bin=git_bin,
+            workdir=workdir,
+            staged=args.staged,
+            base=args.base,
+            max_diff_bytes=args.max_diff_bytes,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     if not diff_stat.strip() and not diff_content.strip():
         print("ERROR: No diff found to review (working tree/target range is clean).", file=sys.stderr)
         return 2
@@ -635,7 +867,7 @@ def handle_review(args: argparse.Namespace) -> int:
         },
     )
 
-    run_dir = create_run_dir(workdir, "review")
+    run_dir = create_run_dir(workdir, "review", runs_dir=args.runs_dir, git_bin=git_bin)
     prompt_file = run_dir / "prompt.md"
     result_file = run_dir / "result.md"
     stderr_file = run_dir / "stderr.log"
@@ -670,7 +902,8 @@ def handle_review(args: argparse.Namespace) -> int:
     duration_s = round(time.monotonic() - started, 2)
     result_text = result_file.read_text(encoding="utf-8") if result_file.is_file() else ""
     severity_counts = count_review_severities(result_text)
-    summary = {
+    verdict = parse_verdict(result_text, mode="review")
+    summary: Dict[str, object] = {
         "mode": "review",
         "sandbox": "read-only",
         "model": model,
@@ -678,12 +911,17 @@ def handle_review(args: argparse.Namespace) -> int:
         "dry_run": args.dry_run,
         "exit_code": exit_code,
         "duration_seconds": duration_s,
-        "verdict": parse_verdict(result_text),
+        "verdict": verdict,
         "severity_counts": severity_counts,
         "excluded_sensitive_files": excluded_sensitive,
         "run_dir": str(run_dir),
         "result_file": str(result_file),
     }
+    if exit_code == 0 and not args.dry_run and verdict is None:
+        summary["verdict_error"] = "Missing or ambiguous VERDICT line"
+        exit_code = 3
+        summary["exit_code"] = exit_code
+
     summary_path = write_summary(run_dir, summary)
     print(f"RUN_DIR={run_dir}")
     print(f"SUMMARY_JSON={summary_path}")
@@ -716,6 +954,12 @@ def handle_delegate(args: argparse.Namespace) -> int:
         print("ERROR: At least one --allow path/pattern is required.", file=sys.stderr)
         return 2
 
+    try:
+        git_root = resolve_git_toplevel(git_bin, workdir)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     brief_text = brief_path.read_text(encoding="utf-8")
     allow_lines = "\n".join(f"- `{p}`" for p in allow_patterns)
     prompt = (
@@ -728,13 +972,20 @@ def handle_delegate(args: argparse.Namespace) -> int:
         f"{brief_text}\n"
     )
 
-    pre_snapshot = snapshot_git_status(git_bin, workdir)
-
-    run_dir = create_run_dir(workdir, "delegate")
+    run_dir = create_run_dir(workdir, "delegate", runs_dir=args.runs_dir, git_bin=git_bin)
     prompt_file = run_dir / "prompt.md"
     result_file = run_dir / "result.md"
     stderr_file = run_dir / "stderr.log"
     prompt_file.write_text(prompt, encoding="utf-8")
+
+    ignore_prefixes: Optional[List[str]] = None
+    try:
+        rel_run = run_dir.resolve().relative_to(git_root).as_posix()
+        ignore_prefixes = [f"{rel_run}/"]
+    except ValueError:
+        ignore_prefixes = None
+
+    pre_snapshot = snapshot_git_status(git_bin, workdir, ignore_prefixes=ignore_prefixes)
 
     started = time.monotonic()
     if args.dry_run:
@@ -761,12 +1012,14 @@ def handle_delegate(args: argparse.Namespace) -> int:
             timeout=args.timeout,
         )
 
-    post_snapshot = snapshot_git_status(git_bin, workdir)
+    post_snapshot = snapshot_git_status(git_bin, workdir, ignore_prefixes=ignore_prefixes)
     touched_files = compute_touched_files(pre_snapshot, post_snapshot)
     unexpected_files = [
         p for p in touched_files if not matches_allow_patterns(p, allow_patterns)
     ]
     scope_violation = len(unexpected_files) > 0
+    if scope_violation and exit_code == 0:
+        exit_code = 4
 
     duration_s = round(time.monotonic() - started, 2)
     summary = {
@@ -808,7 +1061,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_chal.add_argument("--plan", required=True, help="Path to plan-brief.md.")
     p_chal.add_argument("--model", default=None, help=f"Codex model (default: {DEFAULT_MODEL}).")
     p_chal.add_argument("--effort", default=None, choices=VALID_EFFORTS, help="Reasoning effort (default: high).")
-    p_chal.add_argument("--timeout", type=int, default=600, help="Subprocess timeout in seconds.")
+    p_chal.add_argument("--timeout", type=int, default=900, help="Subprocess timeout in seconds.")
+    p_chal.add_argument("--runs-dir", default=None, help="Optional run artifact root outside workdir.")
     p_chal.add_argument("--skip-git-check", action="store_true", help="Pass --skip-git-repo-check.")
     p_chal.add_argument("--dry-run", action="store_true", help="Generate prompt and summary without calling Codex.")
 
@@ -821,7 +1075,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--max-diff-bytes", type=int, default=120000, help="Max diff bytes sent to Codex.")
     p_rev.add_argument("--model", default=None, help=f"Codex model (default: {DEFAULT_MODEL}).")
     p_rev.add_argument("--effort", default=None, choices=VALID_EFFORTS, help="Reasoning effort (default: high).")
-    p_rev.add_argument("--timeout", type=int, default=600, help="Subprocess timeout in seconds.")
+    p_rev.add_argument("--timeout", type=int, default=900, help="Subprocess timeout in seconds.")
+    p_rev.add_argument("--runs-dir", default=None, help="Optional run artifact root outside workdir.")
     p_rev.add_argument("--skip-git-check", action="store_true", help="Pass --skip-git-repo-check.")
     p_rev.add_argument("--dry-run", action="store_true", help="Generate prompt and summary without calling Codex.")
 
@@ -837,6 +1092,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("--model", default=None, help=f"Codex model (default: {DEFAULT_MODEL}).")
     p_del.add_argument("--effort", default=None, choices=VALID_EFFORTS, help="Reasoning effort (default: xhigh).")
     p_del.add_argument("--timeout", type=int, default=900, help="Subprocess timeout in seconds.")
+    p_del.add_argument("--runs-dir", default=None, help="Optional run artifact root outside workdir.")
     p_del.add_argument("--skip-git-check", action="store_true", help="Pass --skip-git-repo-check.")
     p_del.add_argument("--dry-run", action="store_true", help="Generate prompt and summary without calling Codex.")
 
