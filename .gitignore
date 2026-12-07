@@ -1,0 +1,20 @@
+# Dual-engine local run artifacts
+.dual-engine/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+
+# Secrets & local overrides
+.env
+.env.*
+*.local.*
+auth.json
+*.log

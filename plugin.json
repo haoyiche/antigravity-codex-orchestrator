@@ -1,0 +1,13 @@
+{
+  "name": "antigravity-codex-orchestrator",
+  "displayName": "Antigravity × Codex 双引擎编排",
+  "description": "Hybrid L0-L3 dual-engine orchestrator pairing Antigravity (Gemini) as primary driver with local OpenAI Codex CLI for adversarial plan challenge, blind code review, and contract-scoped delegation.",
+  "version": "0.1.0",
+  "repository": "https://github.com/haoyiche/antigravity-codex-orchestrator",
+  "homepage": "https://github.com/haoyiche/antigravity-codex-orchestrator",
+  "suggestedPrompts": [
+    "用双引擎 L1 (challenge) 让 Codex 挑战我当前的技术方案并找出盲区",
+    "用双引擎 L2 (review) 对当前 git 改动做独立盲审，按 P0/P1/P2 输出结论",
+    "用双引擎 L3 (delegate) 按文件白名单把当前疑难 Bug 委派给 Codex 修复"
+  ]
+}
