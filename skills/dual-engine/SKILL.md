@@ -5,7 +5,7 @@ description: Hybrid L0-L3 dual-engine orchestrator combining Antigravity (primar
 
 # Dual-Engine Orchestrator (Antigravity × Codex CLI)
 
-Pair **Antigravity (Gemini)** as primary architect, explorer, UI/browser driver, and final arbiter with **local OpenAI Codex CLI** as an isolated red-team challenger, blind reviewer, and contracted specialist.
+Pair **Antigravity (Gemini)** (wide-context exploration, UI/browser work, fast low-boilerplate implementation, and final arbiter) with **local OpenAI Codex CLI** as an isolated red-team challenger (L1), blind bug-catcher without pushing defensive bloat (L2), and deep algorithmic/concurrency specialist (L3).
 
 ## 1. L0–L3 Routing Matrix
 
@@ -69,7 +69,7 @@ python <skill_dir>/scripts/orchestrate.py review \
 ```
 
 3. Interpret the structured output (`VERDICT: APPROVE | CHANGES_REQUESTED` + `P0 / P1 / P2`):
-   - **Independently verify** every P0/P1 claim against the actual code; do not blindly accept false positives.
+   - **Independently verify** every P0/P1 claim against the actual code; do not blindly accept false positives or speculative/over-defensive boilerplate suggestions.
    - Fix valid P0/P1 issues (P2 is optional and never blocks `APPROVE`).
    - **Convergence Cap (Hard Rule)**: Run at most **2 review rounds** per task. If `CHANGES_REQUESTED` persists after round 2, stop and escalate the unresolved findings to the user.
 
@@ -89,7 +89,7 @@ python <skill_dir>/scripts/orchestrate.py delegate \
 ```
 
 3. Inspect `summary.json` and `result.md`:
-   - Check `scope_violation`: if `true`, review `unexpected_files` immediately and revert unauthorized edits.
+   - Check `scope_violation`: if `true` (runner exits with code `4`), review `unexpected_files` immediately and revert unauthorized edits.
    - Run the verification command directly yourself and inspect the full `git diff` before marking the task done.
 
 ## 7. Artifacts & Context Hygiene

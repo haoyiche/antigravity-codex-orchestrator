@@ -1,6 +1,16 @@
 # Antigravity × Codex Orchestrator
 
-> **L0–L3 分层双引擎编排插件**：让 **Antigravity (Gemini)** 担任主架构师、代码探索与 UI/浏览器主驾，并将本地 **OpenAI Codex CLI** 作为隔离的对抗审校官（Red Team）、独立盲审门禁与白名单受控执行器。
+> **L0–L3 分层双引擎编排插件**：让 **Antigravity (Gemini)** 负责大上下文探索、前端/UI 与**极速清爽的功能初稿**，并将本地 **OpenAI Codex CLI** 作为隔离的方案挑刺官（L1）、只抓真 Bug 的盲审门禁（L2）与深层算法/并发攻坚手（L3）。
+
+*(如果你平时以 **Codex CLI** 作为主终端、希望反过来按需调用 Antigravity / Gemini 做 `scout` / `research` / `build`，请见姊妹仓库 **`codex-antigravity-orchestrator`**。)*
+
+---
+
+## 为什么这样分工？（能力互补与反过度防御性编程）
+
+- **发挥 Gemini 的快与清爽**：Antigravity (Gemini) 擅长吃进大上下文、前端/UI 交互以及**快速写出直白、少冗余的第一版实现**，常规 L0 任务直接直出，不绕弯、无额外延迟。
+- **把 Codex 用在刀刃上**：Codex 推理严谨但偏慢、单用容易堆砌过重的防御性样板；因此只在 **方案高风险挑刺（L1）**、**提交前去上下文盲审（L2）** 和 **算法/并发硬骨头（L3）** 时介入。
+- **反过度防御性编程约束**：L2 盲审与 L3 委派模板明确禁止 Codex 以“为了稳妥”为由要求堆砌冗余内部检查、过度抽象或防御性样板，只报真实可触发的 P0/P1 缺陷。
 
 ---
 
@@ -130,8 +140,8 @@ python skills/dual-engine/scripts/orchestrate.py delegate \
 1. **上下文严格隔离**：严禁向 Codex 倾倒漫长历史对话；L2 仅传递目标摘要、`git diff` 与验证结论，消除先入为主偏差。
 2. **只读沙箱锁死**：L1（`challenge`）与 L2（`review`）在代码层面强制锁定 `-s read-only`。
 3. **2 轮收敛上限**：Antigravity `dual-engine` Skill 工作流在 L2 盲审阶段严格限制最多 **2 轮**，超出后停机并交由用户拍板，防止双模型无限拉扯（独立 CLI 调用默认无状态，由调用方负责轮次控制）。
-4. **L3 白名单越界检测**：`delegate` 在执行前后对 `git status` 做内容哈希快照，一旦修改或新增 `--allow` 之外的文件，立刻标记 `SCOPE_VIOLATION=true`。
-5. **敏感文件自动排除**：L2 diff 提取默认排除 `.env`、`.env.*`、`auth.json`、`*.pem`、`*.key` 等常见凭据文件并在 `summary.json` 中记录。
+4. **L3 白名单越界检测**：`delegate` 在执行前后对 `git status` 做内容哈希快照并独立记录重命名来源，一旦触碰 `--allow` 之外的文件立刻标记 `SCOPE_VIOLATION=true` 并强制返回退出码 **`4`**。
+5. **敏感文件自动排除与进程树防护**：L2 diff 提取默认排除根及嵌套目录的 `.env`、`.env.*`、`auth.json`、`credentials.json`、`id_rsa`/`id_ed25519`、`*.pem`、`*.key` 等凭据文件并在 `summary.json` 中记录；Windows 下支持 Codex 完成输出后 teardown 挂起的整树自动回收。
 
 ---
 

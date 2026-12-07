@@ -25,6 +25,7 @@ You have NO access to prior author discussions—judge strictly from the stated 
    - **P2 (Optional / Nit)**: Readability, minor cleanup, naming. P2 items NEVER block `APPROVE`.
 3. Do NOT invent nitpicks when the diff cleanly achieves the goal. If only P2 or zero issues exist, return `VERDICT: APPROVE`.
 4. Every P0/P1 finding MUST cite exact `file:line`, explain concrete impact, and propose a minimal fix.
+5. **Anti-Defensive-Bloat Rule**: Preserve concise, direct, idiomatic code. Do NOT demand redundant null/type re-checks on trusted internal invariants, speculative abstractions, or heavy defensive wrappers unless there is a concrete, triggerable failure path.
 
 ## Required Output Format (Follow Exactly)
 VERDICT: APPROVE | CHANGES_REQUESTED
